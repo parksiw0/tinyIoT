@@ -28,6 +28,7 @@
 
 #include "coap.h"
 #include "sdt.h"
+#include "https.h"
 
 ResourceTree *rt;
 RTNode *registrar_csr = NULL;
@@ -142,6 +143,11 @@ pthread_t mqtt;
 int mqtt_thread_id;
 #endif
 
+#ifdef ENABLE_HTTPS
+pthread_t https;
+int https_thread_id;
+#endif
+
 #ifdef ENABLE_COAP
 pthread_t coap;
 int coap_thread_id;
@@ -226,6 +232,14 @@ int main(int argc, char **argv)
 		return 0;
 	}
 
+#ifdef ENABLE_HTTPS
+	if (!https_server_init())
+	{
+		logger("MAIN", LOG_LEVEL_ERROR, "HTTPS Error");
+		return 0;
+	}
+#endif
+
 	if (!init_dbp())
 	{
 		logger("MAIN", LOG_LEVEL_ERROR, "DB Error");
@@ -292,6 +306,15 @@ int main(int argc, char **argv)
 	if (coap_thread_id < 0)
 	{
 		fprintf(stderr, "CoAP thread create error\n");
+		return 0;
+	}
+#endif
+
+#ifdef ENABLE_HTTPS
+	https_thread_id = pthread_create(&https, NULL, https_serve, NULL);
+	if (https_thread_id != 0)
+	{
+		fprintf(stderr, "HTTPS thread create error\n");
 		return 0;
 	}
 #endif

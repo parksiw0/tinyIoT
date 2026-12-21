@@ -17,12 +17,7 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <fcntl.h>
-#include <openssl/ssl.h>
-#include <openssl/err.h>
-
-#ifndef HTTPS_VERIFY_PEER
-#define HTTPS_VERIFY_PEER 1
-#endif
+#include "https.h"
 
 #define MAX_CONNECTIONS 1024
 #define BUF_SIZE 65535
@@ -30,79 +25,151 @@
 
 int listenfd;
 int clients[MAX_CONNECTIONS];
-static void start_server(const char *);
+static HTTPSConn *client_tls[MAX_CONNECTIONS];
+static bool client_is_tls[MAX_CONNECTIONS];
+static int slot_ids[MAX_CONNECTIONS];
+static pthread_mutex_t slot_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t slot_once = PTHREAD_ONCE_INIT;
 static void respond(int);
 extern void route(oneM2MPrimitive *o2pt);
 
 static char *buf[MAX_CONNECTIONS];
+
+static void init_slots(void)
+{
+    for (int i = 0; i < MAX_CONNECTIONS; i++)
+    {
+        slot_ids[i] = i;
+        clients[i] = -1;
+    }
+}
+
+static int acquire_slot(int fd, bool tls)
+{
+    static int next = 0;
+    int slot = -1;
+
+    pthread_mutex_lock(&slot_lock);
+    for (int i = 0; i < MAX_CONNECTIONS; i++)
+    {
+        int candidate = (next + i) % MAX_CONNECTIONS;
+        if (clients[candidate] == -1)
+        {
+            slot = candidate;
+            clients[slot] = fd;
+            client_is_tls[slot] = tls;
+            client_tls[slot] = NULL;
+            next = (slot + 1) % MAX_CONNECTIONS;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&slot_lock);
+    return slot;
+}
+
+static void release_slot(int slot)
+{
+    https_close(client_tls[slot]);
+    client_tls[slot] = NULL;
+    close(clients[slot]);
+    pthread_mutex_lock(&slot_lock);
+    clients[slot] = -1;
+    pthread_mutex_unlock(&slot_lock);
+}
+
+static ssize_t conn_recv(int slot, char *dst, size_t len)
+{
+    if (client_tls[slot])
+        return https_read(client_tls[slot], dst, len);
+    return recv(clients[slot], dst, len, 0);
+}
+
+static void conn_send(int slot, const char *src, size_t len)
+{
+    if (client_tls[slot])
+        https_write(client_tls[slot], src, len);
+    else
+        write(clients[slot], src, len);
+}
+
+static void serve_slot(int slot)
+{
+#ifdef ENABLE_HTTPS
+    if (client_is_tls[slot])
+    {
+        client_tls[slot] = https_accept(clients[slot]);
+        if (!client_tls[slot])
+        {
+            release_slot(slot);
+            return;
+        }
+    }
+#endif
+    respond(slot);
+    release_slot(slot);
+}
 
 // Client request
 
 void *respond_thread(void *ps)
 {
     int slot = *((int *)ps);
-    respond(slot);
-    close(clients[slot]);
-    clients[slot] = -1;
+    serve_slot(slot);
     pthread_detach(pthread_self());
     return NULL;
 }
 
-void serve_forever(const char *PORT)
+void http_accept_loop(int listen_fd, bool tls)
 {
     struct sockaddr_in clientaddr;
-    socklen_t addrlen = 0;
-
-    int slot = 0;
-    int slots[MAX_CONNECTIONS];
-    for (int i = 0; i < MAX_CONNECTIONS; i++)
-    {
-        slots[i] = i;
-        clients[i] = -1;
-    }
-
-    start_server(PORT);
-    logger("HTTP", LOG_LEVEL_INFO, "Server started %shttp://127.0.0.1:%s%s", "\033[92m", PORT, "\033[0m");
-    // Ignore SIGCHLD to avoid zombie threads
-    signal(SIGCHLD, SIG_IGN);
-    // ACCEPT connections
+    socklen_t addrlen;
     int on = 1;
     struct timeval tv;
     tv.tv_sec = SOCKET_TIMEOUT;
     tv.tv_usec = 0;
+
+    pthread_once(&slot_once, init_slots);
     while (1)
     {
-        clients[slot] = accept(listenfd, (struct sockaddr *)&clientaddr, &addrlen);
-        setsockopt(clients[slot], IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
-        // set timeout for socket
-        setsockopt(clients[slot], SOL_SOCKET, SO_RCVTIMEO, (char *)&tv, sizeof(tv));
-        if (clients[slot] < 0)
+        addrlen = sizeof(clientaddr);
+        int fd = accept(listen_fd, (struct sockaddr *)&clientaddr, &addrlen);
+        if (fd < 0)
         {
             perror("accept() error");
-            // exit(1);
-            clients[slot] = -1;
+            continue;
+        }
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+        // set timeout for socket
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (char *)&tv, sizeof(tv));
+
+        int slot;
+        while ((slot = acquire_slot(fd, tls)) < 0)
+            usleep(1000);
+
+        if (MONO_THREAD)
+        {
+            serve_slot(slot);
         }
         else
         {
             pthread_t thread_id;
-            if (MONO_THREAD)
-            {
-                respond(slot);
-                close(clients[slot]);
-                clients[slot] = -1;
-            }
-            else
-            {
-                pthread_create(&thread_id, NULL, respond_thread, (void *)&slots[slot]);
-            }
+            if (pthread_create(&thread_id, NULL, respond_thread, (void *)&slot_ids[slot]) != 0)
+                release_slot(slot);
         }
-        while (clients[slot] != -1)
-            slot = (slot + 1) % MAX_CONNECTIONS;
     }
 }
 
+void serve_forever(const char *PORT)
+{
+    listenfd = http_open_listener(PORT);
+    logger("HTTP", LOG_LEVEL_INFO, "Server started %shttp://127.0.0.1:%s%s", "\033[92m", PORT, "\033[0m");
+    // Ignore SIGCHLD to avoid zombie threads
+    signal(SIGCHLD, SIG_IGN);
+    http_accept_loop(listenfd, false);
+}
+
 // start server
-void start_server(const char *port)
+int http_open_listener(const char *port)
 {
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -110,7 +177,7 @@ void start_server(const char *port)
     addr.sin_family = AF_INET;
     inet_pton(AF_INET, "0.0.0.0", &(addr.sin_addr.s_addr));
     addr.sin_port = htons(atoi(port));
-    listenfd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     int option = 1;
     struct linger
     {
@@ -121,31 +188,31 @@ void start_server(const char *port)
     _linger.l_onoff = 0;
     _linger.l_linger = 0;
 
-    setsockopt(listenfd, SOL_SOCKET, SO_REUSEADDR, &option, sizeof(option));
-    setsockopt(listenfd, IPPROTO_TCP, TCP_NODELAY, &option, sizeof(option));
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &option, sizeof(option));
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &option, sizeof(option));
 #ifdef TCP_KEEPALIVE
-    setsockopt(listenfd, IPPROTO_TCP, TCP_KEEPALIVE, &option, sizeof(option));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &option, sizeof(option));
 #endif
-    if (listenfd == -1)
+    if (fd == -1)
     {
         perror("socket() error");
         exit(1);
     }
     // bind socket to address
-    if (bind(listenfd, (struct sockaddr*)&addr, sizeof(addr)) == -1)
+    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) == -1)
     {
         perror("bind() error");
         exit(1);
     }
 
-    if (listen(listenfd, QUEUE_SIZE) != 0)
+    if (listen(fd, QUEUE_SIZE) != 0)
     {
         perror("listen() error");
         exit(1);
     }
+    return fd;
 }
 
-// get header by name
 char *search_header(header_t *h, const char *name)
 {
     if (h == NULL)
@@ -215,11 +282,11 @@ static long now_ms(void)
  *
  * @return bytes in @p dst.
  */
-static size_t recv_until(int fd, char *dst, size_t have, size_t want, long deadline)
+static size_t recv_until(int slot, char *dst, size_t have, size_t want, long deadline)
 {
     while (have < want && now_ms() < deadline)
     {
-        ssize_t n = recv(fd, dst + have, want - have, 0);
+        ssize_t n = conn_recv(slot, dst + have, want - have);
         if (n <= 0)
             break;
         have += (size_t)n;
@@ -250,7 +317,7 @@ void respond(int slot)
     // read until the header block is complete; it may span several segments
     while (total < BUF_SIZE - 1 && now_ms() < deadline)
     {
-        ssize_t n = recv(clients[slot], buf[slot] + total, BUF_SIZE - 1 - total, 0);
+        ssize_t n = conn_recv(slot, buf[slot] + total, BUF_SIZE - 1 - total);
         if (n <= 0)
             break;
         total += (size_t)n;
@@ -295,7 +362,7 @@ void respond(int slot)
             goto cleanup;
         }
         memcpy(body, hdr_end + 4, have);
-        have = recv_until(clients[slot], body, have, want, deadline);
+        have = recv_until(slot, body, have, want, deadline);
         body[have] = '\0';
 
         if (have < want)
@@ -643,13 +710,13 @@ void http_respond_to_client(oneM2MPrimitive *o2pt, int slotno)
     sprintf(buf, "%s %d %s\r\n%s%s\r\n", HTTP_PROTOCOL_VERSION, status_code, status_msg, DEFAULT_RESPONSE_HEADERS, response_headers);
     logger("HTTP", LOG_LEVEL_DEBUG, "Response Header: \n%s", buf);
 
-    write(clients[slotno], buf, strlen(buf));
+    conn_send(slotno, buf, strlen(buf));
 
     if (pc)
     {
         logger("HTTP", LOG_LEVEL_DEBUG, "Response Body: \n%s", pc);
-        write(clients[slotno], pc, strlen(pc));
-        write(clients[slotno], "\r\n", 2);
+        conn_send(slotno, pc, strlen(pc));
+        conn_send(slotno, "\r\n", 2);
     }
 
     if (pc)
@@ -949,81 +1016,17 @@ bool parse_http_response(HTTPResponse *res, char *packet, size_t len)
     return true;
 }
 
-static SSL_CTX *https_client_ctx(void)
+static ssize_t client_recv(int sock, HTTPSConn *tls, char *dst, size_t len)
 {
-    static SSL_CTX *ctx = NULL;
-    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-
-    pthread_mutex_lock(&lock);
-    if (!ctx)
-    {
-        ctx = SSL_CTX_new(TLS_client_method());
-        if (ctx)
-        {
-            SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
-            if (HTTPS_VERIFY_PEER)
-            {
-                SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
-                SSL_CTX_set_default_verify_paths(ctx);
-            }
-            else
-            {
-                SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
-            }
-        }
-    }
-    pthread_mutex_unlock(&lock);
-    return ctx;
-}
-
-static SSL *https_connect(int sock, const char *host)
-{
-    SSL_CTX *ctx = https_client_ctx();
-    if (!ctx)
-        return NULL;
-
-    SSL *ssl = SSL_new(ctx);
-    if (!ssl)
-        return NULL;
-
-    struct in_addr addr4;
-    struct in6_addr addr6;
-    bool is_ip = inet_pton(AF_INET, host, &addr4) == 1 || inet_pton(AF_INET6, host, &addr6) == 1;
-    if (!is_ip)
-        SSL_set_tlsext_host_name(ssl, host);
-    if (HTTPS_VERIFY_PEER)
-    {
-        if (is_ip)
-            X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), host);
-        else
-            SSL_set1_host(ssl, host);
-    }
-
-    SSL_set_fd(ssl, sock);
-    if (SSL_connect(ssl) != 1)
-    {
-        unsigned long err = ERR_get_error();
-        long verify = SSL_get_verify_result(ssl);
-        logger("HTTP", LOG_LEVEL_ERROR, "TLS handshake failed for host %s: %s", host,
-               verify != X509_V_OK ? X509_verify_cert_error_string(verify) : (err ? ERR_reason_error_string(err) : "connection error"));
-        ERR_clear_error();
-        SSL_free(ssl);
-        return NULL;
-    }
-    return ssl;
-}
-
-static ssize_t client_recv(int sock, SSL *ssl, char *dst, size_t len)
-{
-    if (ssl)
-        return SSL_read(ssl, dst, (int)len);
+    if (tls)
+        return https_read(tls, dst, len);
     return recv(sock, dst, len, 0);
 }
 
 static int send_request(char *host, int port, bool use_tls, HTTPRequest *req, HTTPResponse *res)
 {
     struct sockaddr_in serv_addr;
-    SSL *ssl = NULL;
+    HTTPSConn *ssl = NULL;
     char *bs = "";
     memset(&serv_addr, 0, sizeof(serv_addr));
     int sock = socket(PF_INET, SOCK_STREAM, 0);
@@ -1108,16 +1111,12 @@ static int send_request(char *host, int port, bool use_tls, HTTPRequest *req, HT
         req->qs = NULL;
 
     if (ssl)
-        SSL_write(ssl, buffer, strlen(buffer));
+        https_write(ssl, buffer, strlen(buffer));
     else
         send(sock, buffer, strlen(buffer), 0);
     if (res == NULL)
     {
-        if (ssl)
-        {
-            SSL_shutdown(ssl);
-            SSL_free(ssl);
-        }
+        https_close(ssl);
         close(sock);
         return 200;
     }
@@ -1144,11 +1143,7 @@ static int send_request(char *host, int port, bool use_tls, HTTPRequest *req, HT
     { // nothing arrived, or the peer closed on us
         logger("HTTP", LOG_LEVEL_ERROR, "no response from %s:%d", host, port);
         res->status_code = 500;
-        if (ssl)
-        {
-            SSL_shutdown(ssl);
-            SSL_free(ssl);
-        }
+        https_close(ssl);
         close(sock);
         return 500;
     }
@@ -1157,11 +1152,7 @@ static int send_request(char *host, int port, bool use_tls, HTTPRequest *req, HT
     if (!parse_http_response(res, buffer, total))
     {
         res->status_code = 500;
-        if (ssl)
-        {
-            SSL_shutdown(ssl);
-            SSL_free(ssl);
-        }
+        https_close(ssl);
         close(sock);
         return 500;
     }
@@ -1195,11 +1186,7 @@ static int send_request(char *host, int port, bool use_tls, HTTPRequest *req, HT
     if (res->payload)
         normalize_payload(res->payload);
 
-    if (ssl)
-    {
-        SSL_shutdown(ssl);
-        SSL_free(ssl);
-    }
+    https_close(ssl);
     close(sock);
     return res->status_code ? res->status_code : 0;
 }

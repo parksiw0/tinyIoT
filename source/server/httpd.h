@@ -50,6 +50,8 @@ typedef struct _host
 
 // Server control functions
 void serve_forever(const char* PORT);
+int http_open_listener(const char* port);
+void http_accept_loop(int listen_fd, bool tls);
 char* search_header(header_t* h, const char* name);
 void set_header(char* key, char* value, char* response_headers, size_t cap);
 void normalize_payload(char* body);

@@ -170,6 +170,13 @@
 #define WS_PORT 8081
 #endif
 
+// #define ENABLE_HTTPS
+#ifdef ENABLE_HTTPS
+#define HTTPS_PORT "3443"
+#define HTTPS_CERT_FILE "server.crt"
+#define HTTPS_KEY_FILE "server.key"
+#endif
+
 // Additional Settings
 
 // For browser access, CORS should be enabled
